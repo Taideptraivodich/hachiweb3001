@@ -1,12 +1,12 @@
 import React, { useState, useCallback, useMemo } from 'react';
 import {
   DatePicker, Button, Input, Select, Spin, Empty,
-  Tag, Typography, Tooltip, message, Alert
+  Tag, Typography, Tooltip, message, Alert, Modal
 } from 'antd';
 import {
   SearchOutlined, ReloadOutlined, ArrowLeftOutlined,
   InboxOutlined, CalendarOutlined, FileTextOutlined,
-  WarningOutlined, BulbOutlined
+  WarningOutlined, BulbOutlined, PrinterOutlined
 } from '@ant-design/icons';
 import { apiClient as api } from '../api';
 import dayjs from 'dayjs';
@@ -14,6 +14,7 @@ import 'dayjs/locale/vi';
 import quarterOfYear from 'dayjs/plugin/quarterOfYear';
 dayjs.extend(quarterOfYear);
 import { formatMoney } from '../utils';
+import { useResizableColumns, ResizableColGroup, ResetWidthsButton } from './ResizableColumns';
 
 dayjs.locale('vi');
 
@@ -53,6 +54,32 @@ const fmtShort = v => {
   return formatMoney(n);
 };
 
+// ─── Ngày mua / bán gần nhất ─────────────────────────────────────────────────
+// Dữ liệu MISA mới chỉ bắt đầu từ 2026; hàng không có chứng từ mua/bán 2026 là hàng
+// chuyển từ phần mềm cũ sang (chỉ có tồn đầu kỳ).
+const MOC_MISA_MOI = '2026-01-01';
+const SLOW_BUCKETS = [
+  { value: '30',  label: 'Chưa bán 30–90 ngày',  min: 30,  max: 90 },
+  { value: '90',  label: 'Chưa bán 90–180 ngày', min: 90,  max: 180 },
+  { value: '180', label: 'Chưa bán > 180 ngày',  min: 180, max: Infinity },
+  { value: 'none', label: 'Chưa bán lần nào trong 2026', none: true },
+];
+// Trả về { days, estimated } — số ngày kể từ lần bán cuối tới ngày tham chiếu (cuối kỳ xem).
+//  - có ngày bán            → tính từ ngày bán
+//  - chưa bán, có ngày mua  → tính từ ngày mua (estimated)
+//  - chưa bán, không mua    → tính từ 01/01/2026 (estimated, hiển thị dạng "> N")
+function calcChuaBan(r, refDate) {
+  const ref = dayjs(refDate);
+  const base = r.ngay_ban_gan_nhat || r.ngay_mua_gan_nhat || MOC_MISA_MOI;
+  const days = Math.max(0, ref.diff(dayjs(base), 'day'));
+  return { days, estimated: !r.ngay_ban_gan_nhat, noDate: !r.ngay_ban_gan_nhat && !r.ngay_mua_gan_nhat };
+}
+function chuaBanColor(days, C) {
+  if (days >= 180) return C.xuat;
+  if (days >= 90)  return C.warn;
+  return C.sub;
+}
+
 function groupBy(arr, fn) {
   return arr.reduce((acc, item) => {
     const k = fn(item);
@@ -72,6 +99,7 @@ const thS = (C, align = 'right') => ({
   borderRight:  `1px solid ${C.border}`,
   whiteSpace: 'nowrap',
   userSelect: 'none',
+  position: 'relative', overflow: 'hidden', textOverflow: 'ellipsis',   // để cột kéo giãn được
 });
 const tdS = (C, align = 'right', extra = {}) => ({
   padding: '8px 12px',
@@ -80,12 +108,13 @@ const tdS = (C, align = 'right', extra = {}) => ({
   borderRight:  `1px solid ${C.border}`,
   fontSize: 13,
   whiteSpace: 'nowrap',
+  overflow: 'hidden', textOverflow: 'ellipsis',                           // cột hẹp → cắt gọn "…"
   color: C.text,
   ...extra,
 });
 
 // ─── Bảng tổng hợp ───────────────────────────────────────────────────────────
-function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, filters }) {
+function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, filters, refDate }) {
   const ROW_H  = 40;
   const OVERSCAN = 5;
 
@@ -104,6 +133,8 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
     cuoi_ky_gt: acc.cuoi_ky_gt + Number(r.cuoi_ky_gt || 0),
   }), { dau_ky_sl:0, nhap_sl:0, xuat_sl:0, cuoi_ky_sl:0, nhap_gt:0, xuat_gt:0, cuoi_ky_gt:0 }), [data]);
 
+  const cols = useResizableColumns('tonkho-tonghop',
+    [130, 260, 52, 120, 75, 85, 125, 85, 125, 85, 130, 110, 110, 110, 68], { flexIndex: 1 });
   const [scrollTop, setScrollTop] = React.useState(0);
   const [viewH, setViewH]         = React.useState(600);
 
@@ -120,6 +151,7 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
     ro.observe(el);
     cleanupRef.current = () => { el.removeEventListener('scroll', onScroll); ro.disconnect(); };
   }, []);
+  const tableWrapRef = React.useCallback(el => { scrollRef(el); cols.containerRef(el); }, [scrollRef, cols.containerRef]);
 
   // ROOT CAUSE (Lỗi 1/3 - "vùng đen", "bảng vẫn render dữ liệu cũ" khi search/filter):
   // trước đây scrollTop chỉ được reset về 0 trong useEffect, useEffect chạy SAU
@@ -141,13 +173,25 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
   const [sort, setSort] = React.useState({ key: 'ten_hang', dir: 1 });
   const sortedData = React.useMemo(() => {
     const d = [...data];
+    // Cột ngày: so sánh theo số (mốc thời gian) thay vì chuỗi; thiếu ngày = 0 (xếp cuối/đầu theo chiều sort).
+    const val = (r) => {
+      if (sort.key === 'ngay_mua_gan_nhat' || sort.key === 'ngay_ban_gan_nhat') {
+        return r[sort.key] ? dayjs(r[sort.key]).valueOf() : 0;
+      }
+      if (sort.key === 'chua_ban') {
+        // Chưa bán lần nào trong 2026 = chậm nhất → cộng 100000 để luôn xếp trên mọi hàng đã có ngày bán.
+        const cb = calcChuaBan(r, refDate);
+        return r.ngay_ban_gan_nhat ? cb.days : 100000 + cb.days;
+      }
+      return r[sort.key];
+    };
     d.sort((a, b) => {
-      const va = a[sort.key] ?? 0, vb = b[sort.key] ?? 0;
+      const va = val(a) ?? 0, vb = val(b) ?? 0;
       if (typeof va === 'string') return sort.dir * va.localeCompare(vb, 'vi');
       return sort.dir * (Number(vb) - Number(va));
     });
     return d;
-  }, [data, sort]);
+  }, [data, sort, refDate]);
 
   const toggleSort = k => setSort(s => ({ key: k, dir: s.key === k ? -s.dir : -1 }));
   const sortIcon   = k => {
@@ -184,9 +228,17 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
           allowClear style={{ width: 180 }}
           options={danhSachKho.map(k => ({ value: k, label: k }))}
         />
+        <Select
+          placeholder="Lọc hàng bán chậm"
+          value={filters.slow || undefined}
+          onChange={v => onFilter({ slow: v || '' })}
+          allowClear style={{ width: 230 }}
+          options={SLOW_BUCKETS.map(b => ({ value: b.value, label: b.label }))}
+        />
         <Text style={{ color: C.sub, fontSize: 13, marginLeft: 4 }}>
           {data.length} mặt hàng
         </Text>
+        <ResetWidthsButton cols={cols} />
       </div>
 
       {/* Summary cards */}
@@ -220,35 +272,38 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
           ? <Empty description="Không có dữ liệu tồn kho trong kỳ" style={{ padding:'40px 0' }} />
           : (
             <div style={{ border:`1px solid ${C.border}`, borderRadius:8, overflow:'hidden' }}>
-              <div ref={scrollRef} style={{ overflowY:'auto', overflowX:'auto', maxHeight:'calc(100vh - 370px)', overscrollBehavior:'none' }}>
-                <table style={{ width:'100%', borderCollapse:'collapse', tableLayout:'fixed', minWidth:1190 }}>
-                  <colgroup>
-                    <col style={{width:130}}/><col style={{minWidth:220}}/><col style={{width:52}}/>
-                    <col style={{width:120}}/>
-                    <col style={{width:75}}/><col style={{width:85}}/><col style={{width:125}}/>
-                    <col style={{width:85}}/><col style={{width:125}}/><col style={{width:85}}/>
-                    <col style={{width:130}}/><col style={{width:68}}/>
-                  </colgroup>
+              <div ref={tableWrapRef} style={{ overflowY:'auto', overflowX:'auto', maxHeight:'calc(100vh - 370px)', overscrollBehavior:'none' }}>
+                <table style={cols.tableStyle}>
+                  <ResizableColGroup widths={cols.widths} />
                   <thead>
                     <tr>
-                      <th onClick={() => toggleSort('ma_hang')}   style={thSort('ma_hang','left')}>Mã hàng {sortIcon('ma_hang')}</th>
-                      <th onClick={() => toggleSort('ten_hang')}  style={thSort('ten_hang','left')}>Tên hàng {sortIcon('ten_hang')}</th>
-                      <th style={{ ...thS(C,'center'), position:'sticky', top:0, zIndex:2 }}>ĐVT</th>
+                      <th onClick={() => toggleSort('ma_hang')}   style={thSort('ma_hang','left')}>Mã hàng {sortIcon('ma_hang')}{cols.handle(0)}</th>
+                      <th onClick={() => toggleSort('ten_hang')}  style={thSort('ten_hang','left')}>Tên hàng {sortIcon('ten_hang')}{cols.handle(1)}</th>
+                      <th style={{ ...thS(C,'center'), position:'sticky', top:0, zIndex:2 }}>ĐVT{cols.handle(2)}</th>
                       <th onClick={() => toggleSort('don_gia')} style={thSort('don_gia')}>
                         <Tooltip title="Đơn giá giao dịch mới nhất. Mặt hàng có thuế GTGT đã cộng thêm thuế suất thực tế; mặt hàng không thuế giữ nguyên giá mua.">Đơn giá</Tooltip> {sortIcon('don_gia')}
-                      </th>
-                      <th onClick={() => toggleSort('dau_ky_sl')} style={thSort('dau_ky_sl')}>Đầu kỳ (SL) {sortIcon('dau_ky_sl')}</th>
-                      <th onClick={() => toggleSort('nhap_sl')}   style={{ ...thSort('nhap_sl'), color:C.nhap }}>Nhập SL {sortIcon('nhap_sl')}</th>
-                      <th onClick={() => toggleSort('nhap_gt')}   style={{ ...thSort('nhap_gt'), color:C.nhap }}>Nhập GT {sortIcon('nhap_gt')}</th>
-                      <th onClick={() => toggleSort('xuat_sl')}   style={{ ...thSort('xuat_sl'), color:C.xuat }}>Xuất SL {sortIcon('xuat_sl')}</th>
-                      <th onClick={() => toggleSort('xuat_gt')}   style={{ ...thSort('xuat_gt'), color:C.xuat }}>Xuất GT {sortIcon('xuat_gt')}</th>
-                      <th onClick={() => toggleSort('cuoi_ky_sl')} style={{ ...thSort('cuoi_ky_sl'), color:C.ton }}>Tồn SL {sortIcon('cuoi_ky_sl')}</th>
-                      <th onClick={() => toggleSort('cuoi_ky_gt')} style={{ ...thSort('cuoi_ky_gt'), color:C.ton }}>Tồn GT {sortIcon('cuoi_ky_gt')}</th>
-                      <th style={{ ...thS(C,'center'), position:'sticky', top:0, zIndex:2, borderRight:'none', cursor:'default' }}></th>
+                      {cols.handle(3)}</th>
+                      <th onClick={() => toggleSort('dau_ky_sl')} style={thSort('dau_ky_sl')}>Đầu kỳ (SL) {sortIcon('dau_ky_sl')}{cols.handle(4)}</th>
+                      <th onClick={() => toggleSort('nhap_sl')}   style={{ ...thSort('nhap_sl'), color:C.nhap }}>Nhập SL {sortIcon('nhap_sl')}{cols.handle(5)}</th>
+                      <th onClick={() => toggleSort('nhap_gt')}   style={{ ...thSort('nhap_gt'), color:C.nhap }}>Nhập GT {sortIcon('nhap_gt')}{cols.handle(6)}</th>
+                      <th onClick={() => toggleSort('xuat_sl')}   style={{ ...thSort('xuat_sl'), color:C.xuat }}>Xuất SL {sortIcon('xuat_sl')}{cols.handle(7)}</th>
+                      <th onClick={() => toggleSort('xuat_gt')}   style={{ ...thSort('xuat_gt'), color:C.xuat }}>Xuất GT {sortIcon('xuat_gt')}{cols.handle(8)}</th>
+                      <th onClick={() => toggleSort('cuoi_ky_sl')} style={{ ...thSort('cuoi_ky_sl'), color:C.ton }}>Tồn SL {sortIcon('cuoi_ky_sl')}{cols.handle(9)}</th>
+                      <th onClick={() => toggleSort('cuoi_ky_gt')} style={{ ...thSort('cuoi_ky_gt'), color:C.ton }}>Tồn GT {sortIcon('cuoi_ky_gt')}{cols.handle(10)}</th>
+                      <th onClick={() => toggleSort('ngay_mua_gan_nhat')} style={thSort('ngay_mua_gan_nhat','center')}>
+                        <Tooltip title="Ngày hạch toán chứng từ Mua hàng nhập kho gần nhất (MISA 2026). Không tính hàng bán trả lại, nhập khác, tồn đầu kỳ.">Mua gần nhất</Tooltip> {sortIcon('ngay_mua_gan_nhat')}
+                      {cols.handle(11)}</th>
+                      <th onClick={() => toggleSort('ngay_ban_gan_nhat')} style={thSort('ngay_ban_gan_nhat','center')}>
+                        <Tooltip title="Ngày hạch toán chứng từ Xuất kho bán hàng gần nhất (MISA 2026). Không tính xuất trả NCC.">Bán gần nhất</Tooltip> {sortIcon('ngay_ban_gan_nhat')}
+                      {cols.handle(12)}</th>
+                      <th onClick={() => toggleSort('chua_ban')} style={thSort('chua_ban','center')}>
+                        <Tooltip title="Số ngày từ lần bán gần nhất đến cuối kỳ xem. Hàng chưa bán trong 2026: tính từ ngày mua (hoặc từ 01/01/2026 nếu không có ngày mua) và hiện dạng ước lượng.">Chưa bán (ngày)</Tooltip> {sortIcon('chua_ban')}
+                      {cols.handle(13)}</th>
+                      <th style={{ ...thS(C,'center'), position:'sticky', top:0, zIndex:2, borderRight:'none', cursor:'default' }}>{cols.handle(14)}</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {paddingTop > 0 && <tr><td colSpan={12} style={{ height:paddingTop, padding:0, border:'none' }} /></tr>}
+                    {paddingTop > 0 && <tr><td colSpan={15} style={{ height:paddingTop, padding:0, border:'none' }} /></tr>}
                     {visibleRows.map((r, _i) => {
                       const i = startIdx + _i;
                       const isCanhBao = Number(r.cuoi_ky_sl) <= 0;
@@ -306,13 +361,36 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
                           <td style={tdS(C)}>
                             {Number(r.cuoi_ky_gt)!==0 ? <span style={{ color:C.ton }}>{fmt(r.cuoi_ky_gt)}</span> : <span style={{ color:C.muted }}>—</span>}
                           </td>
+                          <td style={tdS(C,'center')}>
+                            {r.ngay_mua_gan_nhat
+                              ? <span style={{ fontVariantNumeric:'tabular-nums' }}>{dayjs(r.ngay_mua_gan_nhat).format('DD/MM/YYYY')}</span>
+                              : <Tooltip title="Không có chứng từ mua trong 2026 — hàng tồn từ phần mềm kế toán cũ"><span style={{ color:C.muted, fontSize:12 }}>Trước 2026</span></Tooltip>}
+                          </td>
+                          <td style={tdS(C,'center')}>
+                            {r.ngay_ban_gan_nhat
+                              ? <span style={{ fontVariantNumeric:'tabular-nums' }}>{dayjs(r.ngay_ban_gan_nhat).format('DD/MM/YYYY')}</span>
+                              : r.ngay_mua_gan_nhat
+                                ? <Tooltip title="Đã mua trong 2026 nhưng chưa có chứng từ bán"><span style={{ color:C.warn, fontSize:12 }}>Chưa bán</span></Tooltip>
+                                : <Tooltip title="Không có chứng từ bán trong 2026 — có thể đã bán ở phần mềm cũ hoặc chưa bán"><span style={{ color:C.muted, fontSize:12 }}>Trước 2026</span></Tooltip>}
+                          </td>
+                          <td style={tdS(C,'center')}>
+                            {(() => {
+                              if (Number(r.cuoi_ky_sl) <= 0) return <span style={{ color:C.muted }}>—</span>;
+                              const cb = calcChuaBan(r, refDate);
+                              return (
+                                <span style={{ color: chuaBanColor(cb.days, C), fontWeight: cb.days >= 90 ? 600 : 400, fontVariantNumeric:'tabular-nums' }}>
+                                  {cb.noDate ? '> ' : cb.estimated ? '≥ ' : ''}{cb.days.toLocaleString('vi-VN')}
+                                </span>
+                              );
+                            })()}
+                          </td>
                           <td style={{ ...tdS(C,'center'), borderRight:'none' }}>
                             <Button size="small" type="link" icon={<FileTextOutlined />} style={{ padding:0, fontSize:12 }}>Chi tiết</Button>
                           </td>
                         </tr>
                       );
                     })}
-                    {paddingBottom > 0 && <tr><td colSpan={12} style={{ height:paddingBottom, padding:0, border:'none' }} /></tr>}
+                    {paddingBottom > 0 && <tr><td colSpan={15} style={{ height:paddingBottom, padding:0, border:'none' }} /></tr>}
 
                   </tbody>
                   <tfoot>
@@ -327,6 +405,7 @@ function TongHopTableInner({ data, danhSachKho, loading, onSelect, onFilter, fil
                       <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}`, color:C.xuat }}>{fmt(totals.xuat_gt)}</td>
                       <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}`, color:C.ton }}>{totals.cuoi_ky_sl.toLocaleString('vi-VN')}</td>
                       <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}`, color:C.ton }}>{fmt(totals.cuoi_ky_gt)}</td>
+                      <td colSpan={3} style={{ ...tdS(C), borderTop:`2px solid ${C.border}` }}></td>
                       <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}`, borderRight:'none' }}></td>
                     </tr>
                   </tfoot>
@@ -344,11 +423,190 @@ const TongHopTable = React.memo(TongHopTableInner, (prev, next) =>
   prev.data === next.data &&
   prev.loading === next.loading &&
   prev.filters === next.filters &&
+  prev.refDate === next.refDate &&
   prev.danhSachKho === next.danhSachKho
 );
 
 // ─── Panel chi tiết ───────────────────────────────────────────────────────────
+// ─── Modal xem / in chứng từ nhập–xuất kho ───────────────────────────────────
+const escHtml = v => String(v ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]));
+const fmtNgay = v => (v ? dayjs(String(v).slice(0, 10)).format('DD/MM/YYYY') : '');
+const vn = n => Number(n || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 });
+
+// Phiếu xuất bán hàng có chứng từ bán hàng liên kết → hiện GIÁ BÁN theo chứng từ đó (như MISA);
+// còn lại hiện số liệu sổ kho (nhập: giá mua, xuất khác: giá vốn).
+function buildSections(ct) {
+  if (ct.ban_hang?.length) {
+    return ct.ban_hang.map(b => ({
+      key: b.so_ct, title: `Chứng từ bán hàng ${b.so_ct}`, sub: `Ngày ${fmtNgay(b.ngay_ct)}`,
+      lines: b.lines, tong_sl: b.tong_sl, hasVat: true,
+      totals: [['Tổng tiền hàng', b.tien_hang], ['Tiền chiết khấu', b.chiet_khau],
+               ['Tiền thuế GTGT', b.thue_gtgt], ['Tổng tiền thanh toán', b.thanh_toan]],
+    }));
+  }
+  return [{ key: 'kho', title: null, sub: '', lines: ct.lines, tong_sl: ct.tong_sl, hasVat: false,
+            totals: [['Cộng thành tiền', ct.tong_tien]] }];
+}
+
+function CtLinesTable({ s }) {
+  return (
+    <div style={{ marginBottom: 14 }}>
+      {s.title && (
+        <div style={{ fontWeight: 600, fontSize: 13, margin: '6px 0', color: C.text }}>
+          {s.title} <span style={{ color: C.sub, fontWeight: 400 }}>· {s.sub}</span>
+        </div>
+      )}
+      <div style={{ overflowX: 'auto', border: `1px solid ${C.border}`, borderRadius: 8 }}>
+        <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 720 }}>
+          <thead>
+            <tr>
+              <th style={thS(C,'center')}>#</th><th style={thS(C,'left')}>Mã hàng</th><th style={thS(C,'left')}>Tên hàng</th>
+              <th style={thS(C,'left')}>Kho</th><th style={thS(C,'center')}>ĐVT</th>
+              <th style={thS(C,'right')}>Số lượng</th><th style={thS(C,'right')}>Đơn giá</th>
+              <th style={{ ...thS(C,'right'), borderRight: 'none' }}>Thành tiền</th>
+            </tr>
+          </thead>
+          <tbody>
+            {s.lines.map((l, i) => (
+              <tr key={i} style={{ background: i%2===0 ? C.rowOdd : C.rowEven }}>
+                <td style={tdS(C,'center')}>{i + 1}</td>
+                <td style={tdS(C,'left')}><Text code style={{ fontSize:12 }}>{l.ma_hang}</Text></td>
+                <td style={{ ...tdS(C,'left'), whiteSpace:'normal' }}>{l.ten_hang}</td>
+                <td style={{ ...tdS(C,'left'), color:C.sub }}>{l.kho || '—'}</td>
+                <td style={{ ...tdS(C,'center'), color:C.sub }}>{l.dvt || '—'}</td>
+                <td style={{ ...tdS(C), fontWeight:600 }}>{vn(l.so_luong)}</td>
+                <td style={tdS(C)}>{vn(l.don_gia)}</td>
+                <td style={{ ...tdS(C), borderRight:'none' }}>{vn(l.thanh_tien)}</td>
+              </tr>
+            ))}
+          </tbody>
+          <tfoot>
+            <tr style={{ background:C.headerBg, fontWeight:700 }}>
+              <td colSpan={5} style={{ ...tdS(C,'right'), borderTop:`2px solid ${C.border}` }}>Cộng ({s.lines.length} dòng)</td>
+              <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}` }}>{vn(s.tong_sl)}</td>
+              <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}` }}></td>
+              <td style={{ ...tdS(C), borderTop:`2px solid ${C.border}`, borderRight:'none' }}></td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div style={{ display:'flex', justifyContent:'flex-end', marginTop:8 }}>
+        <div style={{ minWidth:300, fontSize:13 }}>
+          {s.totals.map(([k, v], i) => (
+            <div key={k} style={{ display:'flex', justifyContent:'space-between', padding:'2px 0',
+              fontWeight: i === s.totals.length - 1 ? 700 : 400 }}>
+              <span style={{ color: C.sub }}>{k}</span><span style={{ fontVariantNumeric:'tabular-nums' }}>{vn(v)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ChungTuModal({ target, onClose }) {
+  const [loading, setLoading] = useState(false);
+  const [ct, setCt]           = useState(null);
+  const [err, setErr]         = useState('');
+
+  React.useEffect(() => {
+    if (!target) return;
+    setCt(null); setErr('');
+    if (!target.ref_id) { setErr('Dòng này chưa có mã chứng từ (dữ liệu offline). Hãy bấm Làm mới khi MISA online.'); return; }
+    let alive = true;
+    setLoading(true);
+    api.get('/tonkho/chung-tu', { params: { ref_id: target.ref_id } })
+      .then(r => { if (alive) setCt(r.data); })
+      .catch(e => { if (alive) setErr(e.response?.data?.error || e.message); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [target]);
+
+  const handlePrint = () => {
+    if (!ct) return;
+    const h = ct.header;
+    const sections = buildSections(ct);
+    const bh = ct.ban_hang?.[0];
+    const doiTuong = bh?.khach_hang || h.ten_doi_tuong;
+    const secHtml = sections.map(s => `
+      ${s.title ? `<h4>${escHtml(s.title)} — ${escHtml(s.sub)}</h4>` : ''}
+      <table><thead><tr><th>STT</th><th>Mã hàng</th><th>Tên hàng</th><th>Kho</th><th>ĐVT</th>
+        <th>Số lượng</th><th>Đơn giá</th><th>Thành tiền</th></tr></thead><tbody>
+        ${s.lines.map((l, i) => `<tr><td class="c">${i + 1}</td><td>${escHtml(l.ma_hang)}</td><td>${escHtml(l.ten_hang)}</td>
+          <td>${escHtml(l.kho)}</td><td class="c">${escHtml(l.dvt)}</td><td class="r">${vn(l.so_luong)}</td>
+          <td class="r">${vn(l.don_gia)}</td><td class="r">${vn(l.thanh_tien)}</td></tr>`).join('')}
+        <tr><td colspan="5" class="r"><b>Cộng</b></td><td class="r"><b>${vn(s.tong_sl)}</b></td><td></td><td></td></tr>
+      </tbody></table>
+      <table class="tot">${s.totals.map(([k, v]) => `<tr><td>${escHtml(k)}</td><td class="r">${vn(v)}</td></tr>`).join('')}</table>`).join('');
+    const w = window.open('', '_blank', 'width=900,height=700');
+    if (!w) { message.warning('Trình duyệt đang chặn cửa sổ in — hãy cho phép popup.'); return; }
+    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${escHtml(h.so_ct)}</title>
+      <style>body{font-family:Arial,sans-serif;font-size:13px;padding:24px;color:#111}
+      h2{text-align:center;margin:0 0 4px} h4{margin:14px 0 4px} .sub{text-align:center;margin-bottom:16px;color:#444}
+      table{width:100%;border-collapse:collapse;margin-top:8px} th,td{border:1px solid #888;padding:5px 7px}
+      th{background:#eee} .r{text-align:right} .c{text-align:center} .info div{margin:3px 0}
+      table.tot{width:320px;margin-left:auto} table.tot td{border:none;padding:2px 7px}
+      .sign{display:flex;justify-content:space-around;margin-top:40px;text-align:center}</style></head><body>
+      <h2>${escHtml(h.loai).toUpperCase()}</h2>
+      <div class="sub">Số: ${escHtml(h.so_ct)} — Ngày ${escHtml(fmtNgay(h.ngay_ct))}</div>
+      <div class="info">
+        <div><b>${h.huong === 'nhap' ? 'Nhà cung cấp' : 'Khách hàng'}:</b> ${escHtml(doiTuong)} ${h.ma_doi_tuong ? '(' + escHtml(h.ma_doi_tuong) + ')' : ''}</div>
+        ${(bh?.dia_chi || h.dia_chi) ? `<div><b>Địa chỉ:</b> ${escHtml(bh?.dia_chi || h.dia_chi)}</div>` : ''}
+        <div><b>Diễn giải:</b> ${escHtml(h.dien_giai)}</div>
+        <div><b>Ngày hạch toán:</b> ${escHtml(fmtNgay(h.ngay_hach_toan))}</div>
+      </div>
+      ${secHtml}
+      <div class="sign"><div>Người lập phiếu<br/><br/><br/></div><div>Thủ kho<br/><br/><br/></div><div>${h.huong === 'nhap' ? 'Người giao hàng' : 'Người nhận hàng'}<br/><br/><br/></div></div>
+      <script>window.onload=function(){window.print()}<\/script></body></html>`);
+    w.document.close();
+  };
+
+  const h = ct?.header;
+  const sections = ct ? buildSections(ct) : [];
+  const label = { color: C.sub, fontSize: 12, width: 110, display: 'inline-block' };
+  return (
+    <Modal
+      open={!!target} onCancel={onClose} width={900} destroyOnHidden
+      title={h ? h.loai : 'Chứng từ'}
+      footer={[
+        <Button key="print" icon={<PrinterOutlined />} onClick={handlePrint} disabled={!ct}>In phiếu</Button>,
+        <Button key="close" type="primary" onClick={onClose}>Đóng</Button>,
+      ]}
+    >
+      <Spin spinning={loading}>
+        {err && <Alert type="warning" showIcon message={err} />}
+        {ct && (
+          <div style={{ color: C.text }}>
+            <div style={{ display:'grid', gridTemplateColumns:'1fr 1fr', gap:'4px 24px', marginBottom:12, fontSize:13 }}>
+              <div><span style={label}>Số chứng từ</span><b>{h.so_ct}</b></div>
+              <div><span style={label}>Ngày hạch toán</span>{fmtNgay(h.ngay_hach_toan)}</div>
+              <div><span style={label}>{h.huong === 'nhap' ? 'Nhà cung cấp' : 'Khách hàng'}</span>{h.ten_doi_tuong || '—'}{h.ma_doi_tuong ? ` (${h.ma_doi_tuong})` : ''}</div>
+              <div><span style={label}>Ngày chứng từ</span>{fmtNgay(h.ngay_ct)}</div>
+              <div style={{ gridColumn:'1 / -1' }}><span style={label}>Diễn giải</span>{h.dien_giai || '—'}</div>
+              {h.dia_chi && <div style={{ gridColumn:'1 / -1' }}><span style={label}>Địa chỉ</span>{h.dia_chi}</div>}
+              {ct.ban_hang?.length > 0 && (
+                <div style={{ gridColumn:'1 / -1' }}><span style={label}>Tham chiếu</span>
+                  {ct.ban_hang.map(b => b.so_ct).join(', ')}</div>
+              )}
+            </div>
+            {h.huong === 'xuat' && !ct.ban_hang?.length && (
+              <Alert type="info" showIcon style={{ marginBottom: 10 }}
+                message={ct.ban_hang_loi
+                  ? 'Không đọc được chứng từ bán hàng liên kết — đang hiện giá vốn theo sổ kho.'
+                  : 'Phiếu xuất này không liên kết chứng từ bán hàng — đơn giá và thành tiền là giá vốn theo sổ kho.'} />
+            )}
+            {sections.map(s => <CtLinesTable key={s.key} s={s} />)}
+          </div>
+        )}
+      </Spin>
+    </Modal>
+  );
+}
+
 export function ChiTietPanel({ hang, initialRange, onBack }) {
+  const [ctTarget, setCtTarget] = useState(null);
+  const cols = useResizableColumns('tonkho-chitiet',
+    [140, 100, 260, 120, 55, 100, 90, 110, 90, 110, 90], { flexIndex: 2 });
   const [range, setRange]     = useState(initialRange);
   const [data, setData]       = useState(null);
   const [loading, setLoad]    = useState(false);
@@ -473,6 +731,7 @@ export function ChiTietPanel({ hang, initialRange, onBack }) {
                 </Tag>
               )}
               <span style={{ color:C.muted, fontSize:12 }}>· {data.data.length} dòng phát sinh</span>
+              <ResetWidthsButton cols={cols} />
             </div>
 
             {ngayList.length === 0
@@ -505,38 +764,40 @@ export function ChiTietPanel({ hang, initialRange, onBack }) {
                       </div>
 
                       <div style={{ border:`1px solid ${C.border}`, borderRadius:'0 0 8px 8px', overflow:'hidden' }}>
-                        <div style={{
+                        <div ref={cols.containerRef} style={{
                           overflowX:'auto', maxWidth:'100%',
                           WebkitOverflowScrolling:'touch', overscrollBehaviorX:'contain',
                         }}>
-                        <table style={{ width:'100%', borderCollapse:'collapse', tableLayout:'fixed', minWidth:1265 }}>
-                          <colgroup>
-                            <col style={{width:140}}/><col style={{width:100}}/><col style={{width:260}}/>
-                            <col style={{width:120}}/><col style={{width:55}}/><col style={{width:100}}/>
-                            <col style={{width:90}}/><col style={{width:110}}/><col style={{width:90}}/>
-                            <col style={{width:110}}/><col style={{width:90}}/>
-                          </colgroup>
+                        <table style={cols.tableStyle}>
+                          <ResizableColGroup widths={cols.widths} />
                           <thead>
                             <tr>
-                              <th style={{ ...thS(C,'left'), width:140 }}>Số chứng từ</th>
-                              <th style={{ ...thS(C,'left'), width:100 }}>Ngày CT</th>
-                              <th style={{ ...thS(C,'left'), minWidth:200 }}>Diễn giải</th>
-                              <th style={{ ...thS(C,'left'), width:120 }}>Tên kho</th>
-                              <th style={{ ...thS(C,'center'), width:55 }}>ĐVT</th>
-                              <th style={{ ...thS(C,'right'), width:100 }}>Đơn giá</th>
-                              <th style={{ ...thS(C,'right'), width:90, color:C.nhap }}>Nhập SL</th>
-                              <th style={{ ...thS(C,'right'), width:110, color:C.nhap }}>Nhập GT</th>
-                              <th style={{ ...thS(C,'right'), width:90, color:C.xuat }}>Xuất SL</th>
-                              <th style={{ ...thS(C,'right'), width:110, color:C.xuat }}>Xuất GT</th>
-                              <th style={{ ...thS(C,'right'), width:90, color:C.ton, borderRight:'none' }}>Tồn SL</th>
+                              <th style={{ ...thS(C,'left'), width:140 }}>Số chứng từ{cols.handle(0)}</th>
+                              <th style={{ ...thS(C,'left'), width:100 }}>Ngày CT{cols.handle(1)}</th>
+                              <th style={{ ...thS(C,'left'), minWidth:200 }}>Diễn giải{cols.handle(2)}</th>
+                              <th style={{ ...thS(C,'left'), width:120 }}>Tên kho{cols.handle(3)}</th>
+                              <th style={{ ...thS(C,'center'), width:55 }}>ĐVT{cols.handle(4)}</th>
+                              <th style={{ ...thS(C,'right'), width:100 }}>Đơn giá{cols.handle(5)}</th>
+                              <th style={{ ...thS(C,'right'), width:90, color:C.nhap }}>Nhập SL{cols.handle(6)}</th>
+                              <th style={{ ...thS(C,'right'), width:110, color:C.nhap }}>Nhập GT{cols.handle(7)}</th>
+                              <th style={{ ...thS(C,'right'), width:90, color:C.xuat }}>Xuất SL{cols.handle(8)}</th>
+                              <th style={{ ...thS(C,'right'), width:110, color:C.xuat }}>Xuất GT{cols.handle(9)}</th>
+                              <th style={{ ...thS(C,'right'), width:90, color:C.ton, borderRight:'none' }}>Tồn SL{cols.handle(10)}</th>
                             </tr>
                           </thead>
                           <tbody>
                             {rows.map((r, i) => (
-                              <tr key={i} style={{ background:i%2===0?C.rowOdd:C.rowEven }}>
-                                <td style={tdS(C,'left')}><Text code style={{ fontSize:11 }}>{r.so_ct}</Text></td>
+                              <tr key={i} style={{ background:i%2===0?C.rowOdd:C.rowEven, cursor:'pointer' }}
+                                onClick={() => setCtTarget({ ref_id: r.ref_id, so_ct: r.so_ct })}
+                                onMouseEnter={e => e.currentTarget.style.background = C.rowHover}
+                                onMouseLeave={e => e.currentTarget.style.background = i%2===0?C.rowOdd:C.rowEven}>
+                                <td style={tdS(C,'left')}>
+                                  <Tooltip title="Bấm để xem chứng từ">
+                                    <Text code style={{ fontSize:11, color:'#1677ff', textDecoration:'underline' }}>{r.so_ct}</Text>
+                                  </Tooltip>
+                                </td>
                                 <td style={{ ...tdS(C,'left'), color:C.sub }}>{dayjs(r.ngay_ct||r.ngay_hach_toan).format('DD/MM/YYYY')}</td>
-                                <td style={{ ...tdS(C,'left'), maxWidth:260, overflow:'hidden', textOverflow:'ellipsis' }}>
+                                <td style={tdS(C,'left')}>
                                   <span title={r.dien_giai}>{r.dien_giai || <span style={{ color:C.muted }}>—</span>}</span>
                                 </td>
                                 <td style={{ ...tdS(C,'left'), color:C.sub }}>{r.kho || <span style={{ color:C.muted }}>—</span>}</td>
@@ -574,6 +835,7 @@ export function ChiTietPanel({ hang, initialRange, onBack }) {
           </>
         )}
       </Spin>
+      <ChungTuModal target={ctTarget} onClose={() => setCtTarget(null)} />
     </div>
   );
 }
@@ -588,7 +850,7 @@ export default function TonKho() {
   const [loading, setLoading]     = useState(false);
   const [loaded, setLoaded]       = useState(false);
   const [selectedHang, setHang]   = useState(null);
-  const [filters, setFilters]     = useState({ q:'', kho:'' });
+  const [filters, setFilters]     = useState({ q:'', kho:'', slow:'' });
   const [fromCache, setFromCache] = useState(false);
   const [cacheNote, setCacheNote] = useState('');
 
@@ -607,7 +869,7 @@ export default function TonKho() {
       setRawData(r.data.data || []);
       setKhoList(r.data.danhSachKho || []);
       setLoaded(true);
-      setFilters({ q:'', kho:'' });
+      setFilters({ q:'', kho:'', slow:'' });
       setFromCache(!!r.data.from_cache);
       setCacheNote(r.data.cache_note || '');
     } catch (e) {
@@ -628,8 +890,19 @@ export default function TonKho() {
       const q = filters.q.toLowerCase();
       d = d.filter(r => (r.ma_hang||'').toLowerCase().includes(q) || (r.ten_hang||'').toLowerCase().includes(q));
     }
+    if (filters.slow) {
+      const b = SLOW_BUCKETS.find(x => x.value === filters.slow);
+      const refDate = range[1] || dayjs();
+      d = d.filter(r => {
+        if (Number(r.cuoi_ky_sl) <= 0) return false;   // chỉ xét hàng còn tồn
+        if (b.none) return !r.ngay_ban_gan_nhat;
+        if (!r.ngay_ban_gan_nhat) return b.max === Infinity;   // chưa bán lần nào ⇒ thuộc nhóm chậm nhất
+        const days = calcChuaBan(r, refDate).days;
+        return days >= b.min && days < b.max;
+      });
+    }
     return d;
-  }, [khoFilteredData, filters.q]);
+  }, [khoFilteredData, filters.q, filters.slow, range]);
 
   return (
     <div style={{ minHeight:'100%', color:C.text }}>
@@ -689,6 +962,7 @@ export default function TonKho() {
               onSelect={handleSelect}
               onFilter={handleFilter}
               filters={filters}
+              refDate={(range[1] || dayjs()).format('YYYY-MM-DD')}
             />
           )}
         </>

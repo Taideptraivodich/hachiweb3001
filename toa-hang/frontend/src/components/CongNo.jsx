@@ -12,6 +12,7 @@ import { apiClient as api } from '../api';
 import dayjs from 'dayjs';
 import 'dayjs/locale/vi';
 import { formatMoney } from '../utils';
+import { useResizableColumns, ResizableColGroup, ResetWidthsButton } from './ResizableColumns';
 
 dayjs.locale('vi');
 
@@ -102,6 +103,7 @@ function mergeVatRows(rows, dauKyNet) {
 function TongHopTable({ data, onSelect, loading }) {
   const [search, setSearch] = useState('');
   const [sort, setSort]     = useState({ key: 'ten_kh', dir: 1 });
+  const cols = useResizableColumns('congno-tonghop', [100, 300, 130, 130, 130, 140, 70], { flexIndex: 1 });
 
   const filtered = data
     .filter(r => {
@@ -142,6 +144,7 @@ function TongHopTable({ data, onSelect, loading }) {
     cursor: 'pointer',
     userSelect: 'none',
     whiteSpace: 'nowrap',
+    position: 'relative', overflow: 'hidden', textOverflow: 'ellipsis',
     borderBottom: `2px solid ${COLOR_BORDER}`,
     borderRight: `1px solid ${COLOR_BORDER}`,
   });
@@ -150,6 +153,7 @@ function TongHopTable({ data, onSelect, loading }) {
     padding: '9px 12px',
     textAlign: align,
     whiteSpace: 'nowrap',
+    overflow: 'hidden', textOverflow: 'ellipsis',
     borderBottom: `1px solid ${COLOR_BORDER}`,
     borderRight: `1px solid ${COLOR_BORDER}`,
     fontSize: 13,
@@ -170,6 +174,7 @@ function TongHopTable({ data, onSelect, loading }) {
         <Text style={{ color: 'var(--text-sub)', fontSize: 13 }}>
           {filtered.length} khách hàng
         </Text>
+        <ResetWidthsButton cols={cols} />
       </div>
 
       {/* Tổng bar */}
@@ -205,37 +210,33 @@ function TongHopTable({ data, onSelect, loading }) {
           ? <Empty description="Không có công nợ trong kỳ" style={{ padding: '40px 0' }} />
           : (
             <div style={{ border: `1px solid ${COLOR_BORDER}`, borderRadius: 8, overflow: 'hidden' }}>
-              <div style={{
+              <div ref={cols.containerRef} style={{
                 overflowX: 'auto', maxWidth: '100%',
                 WebkitOverflowScrolling: 'touch', overscrollBehaviorX: 'contain',
               }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13, tableLayout: 'fixed', minWidth: 900 }}>
-                <colgroup>
-                  <col style={{ width: 100 }} /><col style={{ minWidth: 180 }} /><col style={{ width: 130 }} />
-                  <col style={{ width: 130 }} /><col style={{ width: 130 }} /><col style={{ width: 140 }} />
-                  <col style={{ width: 70 }} />
-                </colgroup>
+              <table style={{ ...cols.tableStyle, fontSize: 13 }}>
+                <ResizableColGroup widths={cols.widths} />
                 <thead>
                   <tr>
                     <th style={{ ...thS('center'), width: 100 }} onClick={() => toggleSort('ma_kh')}>
                       Mã KH <SortIcon k="ma_kh" />
-                    </th>
+                    {cols.handle(0)}</th>
                     <th style={{ ...thS('left'), minWidth: 180 }} onClick={() => toggleSort('ten_kh')}>
                       Tên khách hàng <SortIcon k="ten_kh" />
-                    </th>
+                    {cols.handle(1)}</th>
                     <th style={{ ...thS(), width: 130 }} onClick={() => toggleSort('dau_ky_no')}>
                       Dư đầu kỳ <SortIcon k="dau_ky_no" />
-                    </th>
+                    {cols.handle(2)}</th>
                     <th style={{ ...thS(), width: 130 }} onClick={() => toggleSort('ps_no')}>
                       Phát sinh Nợ <SortIcon k="ps_no" />
-                    </th>
+                    {cols.handle(3)}</th>
                     <th style={{ ...thS(), width: 130 }} onClick={() => toggleSort('ps_co')}>
                       Phát sinh Có <SortIcon k="ps_co" />
-                    </th>
+                    {cols.handle(4)}</th>
                     <th style={{ ...thS(), width: 140 }} onClick={() => toggleSort('du_no_net')}>
                       Còn phải thu <SortIcon k="du_no_net" />
-                    </th>
-                    <th style={{ ...thS('center'), width: 70, borderRight: 'none' }}></th>
+                    {cols.handle(5)}</th>
+                    <th style={{ ...thS('center'), width: 70, borderRight: 'none' }}>{cols.handle(6)}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -308,6 +309,7 @@ function ChiTietPanel({ kh, range, onBack }) {
   const [dauKyNet, setDauKyNet] = useState(0);
   const [loading, setLoading]   = useState(false);
   const [hideVat, setHideVat]   = useState(true);
+  const cols = useResizableColumns('congno-chitiet', [140, 360, 80, 130, 130, 140], { flexIndex: 1 });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -356,12 +358,14 @@ function ChiTietPanel({ kh, range, onBack }) {
     borderBottom: `1px solid ${COLOR_BORDER}`,
     borderRight: `1px solid ${COLOR_BORDER}`,
     whiteSpace: 'nowrap',
+    position: 'relative', overflow: 'hidden', textOverflow: 'ellipsis',
   });
   const tdS = (align = 'left') => ({
     padding: '8px 12px', textAlign: align,
     borderBottom: `1px solid ${COLOR_BORDER}`,
     borderRight: `1px solid ${COLOR_BORDER}`,
     fontSize: 13, whiteSpace: 'nowrap',
+    overflow: 'hidden', textOverflow: 'ellipsis',
   });
 
   return (
@@ -441,6 +445,7 @@ function ChiTietPanel({ kh, range, onBack }) {
               <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>
                 · {displayRows.length} dòng phát sinh
               </span>
+              <ResetWidthsButton cols={cols} />
             </div>
 
             {/* Nhóm theo ngày */}
@@ -486,23 +491,20 @@ function ChiTietPanel({ kh, range, onBack }) {
 
                     {/* Bảng dòng chứng từ */}
                     <div style={{ border: `1px solid ${COLOR_BORDER}`, borderRadius: '0 0 8px 8px', overflow: 'hidden' }}>
-                      <div style={{
+                      <div ref={cols.containerRef} style={{
                         overflowX: 'auto', maxWidth: '100%',
                         WebkitOverflowScrolling: 'touch', overscrollBehaviorX: 'contain',
                       }}>
-                      <table style={{ width: '100%', borderCollapse: 'collapse', tableLayout: 'fixed', minWidth: 880 }}>
-                        <colgroup>
-                          <col style={{ width: 140 }} /><col style={{ width: 260 }} /><col style={{ width: 80 }} />
-                          <col style={{ width: 130 }} /><col style={{ width: 130 }} /><col style={{ width: 140 }} />
-                        </colgroup>
+                      <table style={cols.tableStyle}>
+                        <ResizableColGroup widths={cols.widths} />
                         <thead>
                           <tr>
-                            <th style={{ ...thS('left'), width: 140 }}>Số chứng từ</th>
-                            <th style={{ ...thS('left'), minWidth: 200 }}>Diễn giải</th>
-                            <th style={{ ...thS('center'), width: 80 }}>TK đối ứng</th>
-                            <th style={{ ...thS('right'), width: 130, color: COLOR_NO }}>Phát sinh Nợ</th>
-                            <th style={{ ...thS('right'), width: 130, color: COLOR_CO }}>Phát sinh Có</th>
-                            <th style={{ ...thS('right'), width: 140, borderRight: 'none', color: COLOR_DU }}>Số dư</th>
+                            <th style={{ ...thS('left'), width: 140 }}>Số chứng từ{cols.handle(0)}</th>
+                            <th style={{ ...thS('left'), minWidth: 200 }}>Diễn giải{cols.handle(1)}</th>
+                            <th style={{ ...thS('center'), width: 80 }}>TK đối ứng{cols.handle(2)}</th>
+                            <th style={{ ...thS('right'), width: 130, color: COLOR_NO }}>Phát sinh Nợ{cols.handle(3)}</th>
+                            <th style={{ ...thS('right'), width: 130, color: COLOR_CO }}>Phát sinh Có{cols.handle(4)}</th>
+                            <th style={{ ...thS('right'), width: 140, borderRight: 'none', color: COLOR_DU }}>Số dư{cols.handle(5)}</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -514,7 +516,7 @@ function ChiTietPanel({ kh, range, onBack }) {
                               <td style={tdS('left')}>
                                 <Text code style={{ fontSize: 11 }}>{r.so_ct}</Text>
                               </td>
-                              <td style={{ ...tdS('left'), maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              <td style={tdS('left')}>
                                 <span title={r.dien_giai}>
                                   {r.dien_giai || <span style={{ color: 'var(--text-muted)' }}>—</span>}
                                 </span>
