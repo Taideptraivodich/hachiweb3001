@@ -1,0 +1,19 @@
+﻿{
+  "ma_toa": "99.291126",
+  "ngay_tao": "2026-11-29",
+  "ma_kh": "KH00227",
+  "ten_kh": "TEST",
+  "noi_gui_hang": "grab",
+  "ghi_chu": "TEST",
+  "details": [
+    {
+      "ma_hang": "C2269",
+      "ten_hang": "Bố sau",
+      "so_luong": 1,
+      "don_gia_ban": 400000,
+      "hang_san_xuat": "IBRAKE",
+      "nha_cung_cap": "",
+      "dvt": "Cái"
+    }
+  ]
+}
