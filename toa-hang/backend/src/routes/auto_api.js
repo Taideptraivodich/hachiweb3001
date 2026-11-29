@@ -8,6 +8,7 @@
  * Endpoint:
  *   GET  /api/auto/customers                  danh sách khách (toàn bộ)
  *   GET  /api/auto/items                      danh sách hàng (gộp theo mã) + NSX hay dùng
+ *   GET  /api/auto/codes                      mã hợp lệ ngoài kho MISA (lịch sử bán + mã ngoài NCC)
  *   GET  /api/auto/history/by-customer/:ma_kh lịch sử bán theo khách
  *   GET  /api/auto/orders/:ma_toa/image       ảnh PNG phiếu xuất (cần puppeteer)
  *   *    /api/auto/orders/...                 dùng lại router orders hiện có (tạo/xem/xoá đơn)
@@ -94,6 +95,47 @@ router.get('/history/by-customer/:ma_kh', async (req, res) => {
       LIMIT $limit`, { $m: req.params.ma_kh, $limit: limit });
     db.close();
     res.json({ ma_kh: req.params.ma_kh, lich_su_import: rows, toa_gan_day: recent });
+  } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ─── Mã hàng hợp lệ ngoài kho MISA: lịch sử bán (QLĐH) + mã ngoài NCC ─────────
+// Màn hình "Tra mã / Mã ngoài" của Hachi chấp nhận mã nằm ở nhiều nguồn, không chỉ product_cache.
+// Toa có thể ghi mã như C2269 (iBrake) mà không có trong kho MISA nhưng đã bán nhiều lần.
+// Endpoint này trả các mã đó để bot coi là mã hợp lệ. Mã loại 555 bị loại ra vì Hachi
+// quy định 555 phải quy đổi sang mã Aisin/mã kho (bot không tự quy đổi).
+router.get('/codes', async (req, res) => {
+  try {
+    const db = await getDb();
+    const hist = dbQuery(db, `
+      SELECT ma_hang, MAX(mo_ta) AS ten_hang, MAX(hang_sx) AS nsx, MAX(dvt) AS dvt, COUNT(*) AS so_dong
+      FROM sales_history
+      WHERE ma_hang IS NOT NULL AND TRIM(ma_hang) <> ''
+      GROUP BY ma_hang`);
+    const ext = dbQuery(db, `
+      SELECT ma_ngoai AS ma_hang, MAX(xe_ap_dung) AS ten_hang, MAX(nha_cc) AS nsx, loai_ma
+      FROM ma_ngoai
+      WHERE COALESCE(trang_thai, 'da_xac_nhan') != 'vo_hieu'
+        AND ma_ngoai IS NOT NULL AND TRIM(ma_ngoai) <> ''
+        AND UPPER(COALESCE(loai_ma, '')) != '555'
+      GROUP BY ma_ngoai, loai_ma`);
+    db.close();
+
+    const norm = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+    const seen = new Set();
+    const data = [];
+    for (const r of hist) {
+      const k = norm(r.ma_hang);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      data.push({ ma_hang: String(r.ma_hang).trim(), ten_hang: r.ten_hang || '', nsx: r.nsx || '', dvt: r.dvt || '', source: 'lich_su', so_dong: r.so_dong });
+    }
+    for (const r of ext) {
+      const k = norm(r.ma_hang);
+      if (!k || seen.has(k)) continue;
+      seen.add(k);
+      data.push({ ma_hang: String(r.ma_hang).trim(), ten_hang: r.ten_hang || '', nsx: r.nsx || '', dvt: '', source: 'ma_ngoai:' + (r.loai_ma || ''), so_dong: 0 });
+    }
+    res.json({ total: data.length, data });
   } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
