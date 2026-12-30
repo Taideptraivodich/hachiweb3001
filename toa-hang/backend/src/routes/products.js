@@ -1,62 +1,86 @@
-const express = require('express');
-const router  = express.Router();
-const { getDb, dbQuery, dbGet } = require('../sqlite');
-const { syncProducts, syncCustomers } = require('../sync');
+const express = require("express");
+const router = express.Router();
+const { getDb, dbQuery, dbGet, vnNorm } = require("../sqlite");
+const { syncProducts, syncCustomers } = require("../sync");
 
-router.get('/', async (req, res) => {
+// Mỗi từ phải xuất hiện, không cần đúng thứ tự
+function buildSearch(raw, cols) {
+  const params = {};
+  const where = vnNorm(raw)
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word, i) => {
+      params[`$w${i}`] = `%${word}%`;
+      return `(${cols.map((c) => `vn_norm(${c}) LIKE $w${i}`).join(" OR ")})`;
+    })
+    .join(" AND ");
+  return { where, params };
+}
+
+router.get("/", async (req, res) => {
   try {
-    const db  = await getDb();
-    const raw = (req.query.q || '').trim();
-    if (!raw) { db.close(); return res.json([]); }
-    const q     = `%${raw}%`;
-    const qLow  = `%${raw.toLowerCase()}%`;
-    // LIKE gốc: match byte-exact tiếng Việt có dấu (nước mắt → Nước Mắt)
-    // LOWER(): match ASCII case-insensitive (4lg → 4LG, sp → SP...)
-    // UNION dedupe, giữ LIMIT hợp lý
-    const rows = dbQuery(db,
+    const db = await getDb();
+    const raw = (req.query.q || "").trim();
+    if (!raw) {
+      db.close();
+      return res.json([]);
+    }
+    const { where, params } = buildSearch(raw, ["ma_hang", "ten_hang"]);
+    const rows = dbQuery(
+      db,
       `SELECT ma_hang, ten_hang, kho, dvt, ton_kho, gia_von
-       FROM product_cache
-       WHERE (ma_hang LIKE $q OR ten_hang LIKE $q)
-          OR (LOWER(ma_hang) LIKE $qLow OR LOWER(ten_hang) LIKE $qLow)
-       ORDER BY ten_hang LIMIT 50`,
-      { $q: q, $qLow: qLow }
+       FROM product_cache WHERE ${where} ORDER BY ten_hang LIMIT 50`,
+      params,
     );
     db.close();
     res.json(rows);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-router.get('/all', async (req, res) => {
+router.get("/all", async (req, res) => {
   try {
-    const db   = await getDb();
-    const rows = dbQuery(db, `SELECT ma_hang, ten_hang, kho, dvt, ton_kho, gia_von FROM product_cache ORDER BY ten_hang`);
+    const db = await getDb();
+    const rows = dbQuery(
+      db,
+      `SELECT ma_hang, ten_hang, kho, dvt, ton_kho, gia_von FROM product_cache ORDER BY ten_hang`,
+    );
     db.close();
     res.json(rows);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-router.post('/sync', async (req, res) => { res.json(await syncProducts()); });
+router.post("/sync", async (req, res) => {
+  res.json(await syncProducts());
+});
 
-router.get('/customers', async (req, res) => {
+router.get("/customers", async (req, res) => {
   try {
-    const db  = await getDb();
-    const raw = (req.query.q || '').trim();
-    if (!raw) { db.close(); return res.json([]); }
-    const q    = `%${raw}%`;
-    const qLow = `%${raw.toLowerCase()}%`;
-    const rows = dbQuery(db,
+    const db = await getDb();
+    const raw = (req.query.q || "").trim();
+    if (!raw) {
+      db.close();
+      return res.json([]);
+    }
+    const { where, params } = buildSearch(raw, ["ten_kh", "ma_kh"]);
+    const rows = dbQuery(
+      db,
       `SELECT ma_kh, ten_kh, dien_thoai, dia_chi
-       FROM customer_cache
-       WHERE (ten_kh LIKE $q OR ma_kh LIKE $q)
-          OR (LOWER(ten_kh) LIKE $qLow OR LOWER(ma_kh) LIKE $qLow)
-       ORDER BY ten_kh LIMIT 20`,
-      { $q: q, $qLow: qLow }
+       FROM customer_cache WHERE ${where} ORDER BY ten_kh LIMIT 20`,
+      params,
     );
     db.close();
     res.json(rows);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
-router.post('/customers/sync', async (req, res) => { res.json(await syncCustomers()); });
+router.post("/customers/sync", async (req, res) => {
+  res.json(await syncCustomers());
+});
 
 module.exports = router;

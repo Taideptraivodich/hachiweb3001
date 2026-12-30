@@ -49,11 +49,13 @@ app.use("/api/auto", require("./src/routes/auto_api"));
 app.use("/api", requireAuth);
 
 // API routes
+app.use("/api/sales-lines", require("./src/routes/sales_lines"));
 app.use("/api/products", productsRouter);
 app.use("/api/ma-ngoai", require("./src/routes/ma_ngoai"));
 app.use("/api/navigation", require("./src/routes/navigation"));
 app.use("/api/data-sources", require("./src/routes/data_sources"));
 app.use("/api/orders", ordersRouter);
+app.use("/api/import-orders", require("./src/routes/import_orders"));
 app.use("/api/reports", reportsRouter);
 app.use("/api/history", historyRouter);
 app.use("/api/congno", congnoRouter);
